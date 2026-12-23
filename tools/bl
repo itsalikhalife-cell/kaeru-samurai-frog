@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Run a Blender script headless, a few at a time.
+
+    tools/bl path/to/script.py [args...]
+
+* At most BL_SLOTS (default 3: a full scene takes 5 to 8 GB) Blenders run at once, however many are started, so the GPU and RAM never get swamped.
+  Extra calls wait in line, first come, first served. Workbench previews (render.py --mode wb) and checkshot.py have a separate lane of BL_LIGHT_SLOTS (default 2).
+  BL_LIGHT=1 puts any other script without path tracing into that lane (asset builds, measurements).
+* Log noise is filtered. Python exceptions give a non-zero exit code.
+* BL_TIMEOUT (default 540 s) kills a runaway job; waiting for a slot does not count.
+* If Blender itself crashes (exit -6 and friends, not a Python error) the job is started once more.
+"""
+import fcntl, os, signal, subprocess, sys, threading, time
+BLENDER = os.environ.get('BL_BLENDER', '/Applications/Blender.app/Contents/MacOS/Blender')
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LOCKS = os.path.join(ROOT, 'build', '.locks'); os.makedirs(LOCKS, exist_ok=True)
+A = sys.argv[1:]; MODE = A[A.index('--mode') + 1] if '--mode' in A[:-1] else 'wb'
+LIGHT = os.environ.get('BL_LIGHT') == '1' or any(x.endswith('checkshot.py') for x in A[:1]) or (any(x.endswith('src/render.py') for x in A[:1]) and MODE == 'wb')      # no path tracing: own lane
+KIND = 'light' if LIGHT else 'slot'; SLOTS = int(os.environ.get('BL_LIGHT_SLOTS', '2') if LIGHT else os.environ.get('BL_SLOTS', '3')); TIMEOUT = float(os.environ.get('BL_TIMEOUT', '540'))
+if len(sys.argv) < 2: sys.exit(__doc__)
+t0 = time.time(); held = None
+# first come, first served: everybody draws a ticket and keeps it locked while waiting; only the holder of the oldest living ticket may take a slot
+QUEUE = os.path.join(LOCKS, 'queue_' + KIND); os.makedirs(QUEUE, exist_ok=True); NAME = f'{time.time_ns()}_{os.getpid()}'; ticket = open(os.path.join(QUEUE, NAME), 'w'); fcntl.flock(ticket, fcntl.LOCK_EX)
+
+
+def my_turn():
+    for n in sorted(os.listdir(QUEUE)):
+        if n >= NAME: return True
+        q = os.path.join(QUEUE, n)
+        try: f = open(q)
+        except OSError: continue
+        try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError: f.close(); return False                                                      # alive and earlier than me
+        try:
+            if time.time() - os.path.getmtime(q) > 5: os.unlink(q)                                    # its owner is gone (killed while waiting)
+        except OSError: pass                                                                          # its owner left the line in this very moment
+        f.close()
+    return True
+
+
+try:
+    while held is None:
+        if my_turn():
+            for i in range(SLOTS):
+                f = open(os.path.join(LOCKS, f'{KIND}{i}'), 'w')
+                try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); held = f; break
+                except OSError: f.close()
+        if held is None: time.sleep(0.25)
+finally:
+    try: os.unlink(os.path.join(QUEUE, NAME))
+    except OSError: pass
+    ticket.close()
+w = time.time() - t0
+if w > 2: print(f'[bl] waited {w:.0f}s for a render slot', flush=True)
+CRASH = (-signal.SIGABRT, -signal.SIGSEGV, -signal.SIGBUS, -signal.SIGTRAP, -signal.SIGILL)
+SKIP = ('Fra:', 'Info:', 'Blender quit', 'Blender 5.', 'Saved:', ' Time:', 'Time:', 'Read blend', 'DeprecationWarning', '| ')
+
+
+def run():
+    p = subprocess.Popen([BLENDER, '-b', '--factory-startup', '--python-exit-code', '1',
+                          '--python-expr', f'import sys; sys.dont_write_bytecode = True; sys.path.insert(0, {os.path.join(ROOT, "src")!r})', '-P', sys.argv[1], '--', *sys.argv[2:]],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', start_new_session=True)
+    def kill():
+        print(f'[bl] TIMEOUT after {TIMEOUT:.0f}s', flush=True); os.killpg(p.pid, signal.SIGKILL)
+    tm = threading.Timer(TIMEOUT, kill); tm.start(); t1 = time.time()
+    try:
+        for line in p.stdout:
+            s = line.rstrip()
+            if s and not s.lstrip().startswith(SKIP) and 'expected to be removed in Blender 6.0' not in s and not s.strip().endswith('.use_nodes=True') and '| Saved:' not in s:
+                print(s, flush=True)
+    except KeyboardInterrupt: os.killpg(p.pid, signal.SIGKILL); p.wait(); tm.cancel(); sys.exit(1)
+    rc = p.wait(); tm.cancel(); print(f'[bl] exit {rc} in {time.time()-t1:.1f}s', flush=True); return rc
+
+
+rc = run()
+if rc in CRASH: print('[bl] Blender itself crashed (usually its Metal shader cache, a race at start-up): once more', flush=True); rc = run()
+sys.exit(rc if rc >= 0 else 1)
